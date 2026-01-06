@@ -74,7 +74,7 @@ if (flatRepo.isDirectory()) {
 		repositories {
 			mavenLocal()
 			mavenCentral()
-			jcenter()
+			gradlePluginPortal()
 			flatDir name: "flat", dirs:["$flatRepo"]
 		}
 	}

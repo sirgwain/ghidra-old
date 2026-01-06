@@ -42,12 +42,96 @@ public interface ValueSortedMap<K, V> extends Map<K, V> {
 		default Spliterator<Entry<K, V>> spliterator() {
 			return Spliterators.spliterator(this, Spliterator.ORDERED | Spliterator.DISTINCT);
 		}
+
+		// Override reversed() to resolve conflict between List and Deque
+		@Override
+		default ValueSortedMapEntryList<K, V> reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
+		}
+
+		// Override removeLast() to resolve conflict between List and Deque
+		@Override
+		default Entry<K, V> removeLast() {
+			throw new UnsupportedOperationException("removeLast() not implemented");
+		}
+
+		// Override removeFirst() to resolve conflict between List and Deque
+		@Override
+		default Entry<K, V> removeFirst() {
+			throw new UnsupportedOperationException("removeFirst() not implemented");
+		}
+
+		// Override getLast() to resolve conflict between List and Deque
+		@Override
+		default Entry<K, V> getLast() {
+			throw new UnsupportedOperationException("getLast() not implemented");
+		}
+
+		// Override getFirst() to resolve conflict between List and Deque
+		@Override
+		default Entry<K, V> getFirst() {
+			throw new UnsupportedOperationException("getFirst() not implemented");
+		}
+
+		// Override addLast() to resolve conflict between List and Deque
+		@Override
+		default void addLast(Entry<K, V> e) {
+			throw new UnsupportedOperationException("addLast() not implemented");
+		}
+
+		// Override addFirst() to resolve conflict between List and Deque
+		@Override
+		default void addFirst(Entry<K, V> e) {
+			throw new UnsupportedOperationException("addFirst() not implemented");
+		}
 	}
 
 	public interface ValueSortedMapKeyList<K> extends Set<K>, List<K>, Deque<K> {
 		@Override
 		default Spliterator<K> spliterator() {
 			return Spliterators.spliterator(this, Spliterator.ORDERED | Spliterator.DISTINCT);
+		}
+
+		// Override reversed() to resolve conflict between List and Deque
+		@Override
+		default ValueSortedMapKeyList<K> reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
+		}
+
+		// Override removeLast() to resolve conflict between List and Deque
+		@Override
+		default K removeLast() {
+			throw new UnsupportedOperationException("removeLast() not implemented");
+		}
+
+		// Override removeFirst() to resolve conflict between List and Deque
+		@Override
+		default K removeFirst() {
+			throw new UnsupportedOperationException("removeFirst() not implemented");
+		}
+
+		// Override getLast() to resolve conflict between List and Deque
+		@Override
+		default K getLast() {
+			throw new UnsupportedOperationException("getLast() not implemented");
+		}
+
+		// Override getFirst() to resolve conflict between List and Deque
+		@Override
+		default K getFirst() {
+			throw new UnsupportedOperationException("getFirst() not implemented");
+		}
+
+		// Override addLast() to resolve conflict between List and Deque
+		@Override
+		default void addLast(K e) {
+			throw new UnsupportedOperationException("addLast() not implemented");
+		}
+
+		// Override addFirst() to resolve conflict between List and Deque
+		@Override
+		default void addFirst(K e) {
+			throw new UnsupportedOperationException("addFirst() not implemented");
 		}
 	}
 

@@ -56,8 +56,10 @@ processTestResources {
 }
 	
 plugins.withId('java') {
-	sourceCompatibility = "${rootProject.JAVA_COMPILER}"
-	targetCompatibility = "${rootProject.JAVA_COMPILER}"
+	java {
+		sourceCompatibility = "${rootProject.JAVA_COMPILER}"
+		targetCompatibility = "${rootProject.JAVA_COMPILER}"
+	}
 }
 
 

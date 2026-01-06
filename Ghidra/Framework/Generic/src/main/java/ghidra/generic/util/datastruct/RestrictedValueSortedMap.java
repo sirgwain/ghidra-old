@@ -540,6 +540,11 @@ public class RestrictedValueSortedMap<K, V> implements ValueSortedMap<K, V> {
 		public Iterator<Entry<K, V>> descendingIterator() {
 			return new ReversedListIterator<>(new RestrictedEntryListIterator(restrictedSize()));
 		}
+
+		@Override
+		public ValueSortedMapEntryList<K, V> reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
+		}
 	}
 
 	/**
@@ -813,6 +818,11 @@ public class RestrictedValueSortedMap<K, V> implements ValueSortedMap<K, V> {
 		@Override
 		public Iterator<K> descendingIterator() {
 			return new ReversedListIterator<>(new RestrictedKeyListIterator(restrictedSize()));
+		}
+
+		@Override
+		public ValueSortedMapKeyList<K> reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
 		}
 	}
 

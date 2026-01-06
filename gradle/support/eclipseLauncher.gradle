@@ -19,12 +19,34 @@ import org.gradle.process.JavaExecSpec;
 import org.gradle.api.file.*;
 import org.gradle.api.tasks.*;
 import org.gradle.api.internal.file.UnionFileCollection;
+import org.gradle.api.model.ObjectFactory;
+import org.gradle.api.internal.provider.PropertyFactory;
+import org.gradle.process.internal.ExecActionFactory;
+import org.gradle.jvm.toolchain.JavaToolchainService;
+import org.gradle.api.provider.ProviderFactory;
 
 import groovy.xml.MarkupBuilder;
 
-public class WriteEclipseLauncher extends JavaExec {
+import javax.inject.Inject;
+
+public abstract class WriteEclipseLauncher extends JavaExec {
 	@OutputFile
 	File dest;
+
+	@Inject
+	public abstract ObjectFactory getObjectFactory();
+
+	@Inject
+	public abstract PropertyFactory getPropertyFactory();
+
+	@Inject
+	public abstract ExecActionFactory getExecActionFactory();
+
+	@Inject
+	public abstract JavaToolchainService getJavaToolchainService();
+
+	@Inject
+	public abstract ProviderFactory getProviderFactory();
 
 	@Input
 	boolean isRunFave = false;

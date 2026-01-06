@@ -74,7 +74,7 @@ dependencies {
 	}
 }*/
 
-task generateProto {
+task generateProto(type: Exec) {
 	ext.srcdir = file("src/main/proto")
 	ext.src = fileTree(srcdir) {
 		include "**/*.proto"
@@ -83,15 +83,13 @@ task generateProto {
 	outputs.dir(outdir)
 	inputs.files(src)
 	dependsOn(configurations.protocArtifact)
-	doLast {
+	doFirst {
 		def exe = configurations.protocArtifact.first()
 		if (!isCurrentWindows()) {
 			exe.setExecutable(true)
 		}
-		exec {
-			commandLine exe, "--java_out=$outdir", "-I$srcdir"
-			args src
-		}
+		commandLine exe, "--java_out=$outdir", "-I$srcdir"
+		args src.files
 	}
 }
 

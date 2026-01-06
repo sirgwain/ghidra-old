@@ -260,10 +260,9 @@ def String searchFilesForJar (proj, conf, jar) {
 	String resolution = null
 	
 	if (conf.isCanBeResolved()) {
-		ResolvedConfiguration rc = conf.getResolvedConfiguration()
-		rc.getFiles().each { f ->
+		conf.files.each { f ->
 			if (jar.equals(f)) {
-				resolution = rootProject.relativePath(proj.projectDir) + "/lib/" + f.name		
+				resolution = rootProject.relativePath(proj.projectDir) + "/lib/" + f.name
 			}
 		}
 	}
@@ -285,9 +284,9 @@ def String searchDependenciesForJar (proj, conf, jarFile) {
 		
 	String relPath = null
 	
-	Set<ProjectDependency> projectDependencies = conf.getAllDependencies().withType(ProjectDependency) 
+	Set<ProjectDependency> projectDependencies = conf.getAllDependencies().withType(ProjectDependency)
 	for (ProjectDependency dependency : projectDependencies) {
-		Project dependencyProject = dependency.getDependencyProject()
+		Project dependencyProject = project.project(dependency.path)
 		Configuration depProjectConf = dependencyProject.getConfigurations().getByName(conf.getName())
 		relPath = findJarInDistribution(dependencyProject, depProjectConf, jarFile);
 		if (relPath != null) {

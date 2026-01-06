@@ -322,4 +322,10 @@ public class DynamicSortedTreeSet<E> extends AbstractSet<E> implements List<E>, 
 	public boolean update(E e) {
 		return map.update(e);
 	}
+
+	// Override reversed() to resolve conflict between List and Deque
+	@Override
+	public DynamicSortedTreeSet<E> reversed() {
+		throw new UnsupportedOperationException("reversed() not implemented");
+	}
 }

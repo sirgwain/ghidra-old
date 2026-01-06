@@ -959,6 +959,11 @@ public class TreeValueSortedMap<K, V> extends AbstractMap<K, V> implements Value
 		public List<Entry<K, V>> subList(int fromIndex, int toIndex) {
 			throw new UnsupportedOperationException();
 		}
+
+		@Override
+		public ValueSortedMapEntryList<K, V> reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
+		}
 	}
 
 	/**
@@ -1196,6 +1201,11 @@ public class TreeValueSortedMap<K, V> extends AbstractMap<K, V> implements Value
 		@Override
 		public List<K> subList(int fromIndex, int toIndex) {
 			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public ValueSortedMapKeyList<K> reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
 		}
 	}
 
@@ -1524,6 +1534,12 @@ public class TreeValueSortedMap<K, V> extends AbstractMap<K, V> implements Value
 		@Override
 		public List<V> subList(int fromIndex, int toIndex) {
 			throw new UnsupportedOperationException();
+		}
+
+		// Override reversed() to resolve conflict between List and Deque
+		@Override
+		public ValueSortedTreeMapValues reversed() {
+			throw new UnsupportedOperationException("reversed() not implemented");
 		}
 	}
 
