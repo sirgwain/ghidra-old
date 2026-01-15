@@ -15,6 +15,7 @@
  */
 #include "printc.hh"
 #include "funcdata.hh"
+#include "debug.hh"
 
 namespace ghidra {
 
@@ -424,6 +425,45 @@ bool PrintC::checkAddressOfCast(const PcodeOp *op) const
 void PrintC::opFunc(const PcodeOp *op)
 
 {
+
+// Special-case segmented far-pointer construction (Win16): CPUI_PIECE prints as CONCATxx().
+  // When forming a far pointer, the high half is the segment, low half is the offset.
+  // We want symbol resolution for the offset to prefer the hinted segment rather than DS.
+  if (op->code() == CPUI_PIECE && op->numInput() == 2) {
+    const Varnode *hi = op->getIn(0);
+    const Varnode *lo = op->getIn(1);
+    if (hi->isConstant() && hi->getSize() == 2 && lo->getSize() == 2 && op->getOut() != (Varnode *)0 && op->getOut()->getSize() == 4) {
+      SEGDBG("opFunc: CPUI_PIECE candidate: outSz=%d hi=0x%04llx lo=0x%04llx hiSz=%d loSz=%d hiConst=%d loConst=%d\nop: %s",
+            (op->getOut()!=nullptr) ? (int)op->getOut()->getSize() : -1,
+            hi->getOffset(),
+            lo->getOffset(),
+            (int)hi->getSize(),
+            (int)lo->getSize(),
+            (int)hi->isConstant(),
+            (int)lo->isConstant(),
+            segdbg_pcodeop(op).c_str()
+            );
+
+      // Use default code space by convention: many Win16 const tables live in CS.
+      AddrSpace *spc = glb->getDefaultCodeSpace();
+      uintb seg = hi->getOffset() & 0xffff;
+
+      // IMPORTANT:
+      //   - We want to print as CONCAT22(SEG, OFF)
+      //   - We want the segment-hint active while printing the offset half, so that
+      //     constants like 0x4872 resolve against CS tables (e.g. rghuldefSB) instead of DS.
+      // pushVn() defers emission, so we must leave the hint active until recurse() drains.
+      // The hint is auto-cleared by PrintLanguage::recurse() when it returns to the recorded floor.
+
+      SEGDBG("  opFunc: setScalarSegHint: spc=%s seg=0x%04llx addr:0x%04llx",
+             spc ? spc->getName().c_str() : "<null>",
+             (unsigned long long)(seg & 0xffff),
+             lo->getOffset()
+            );
+      setScalarSegHint(spc, seg);
+    }
+  }
+
   pushOp(&function_call,op);
   // Using function syntax but don't markup the name as
   // a normal function call
@@ -1147,10 +1187,55 @@ void PrintC::opPtrsub(const PcodeOp *op)
 /// - slot 2 is the pointer we are really interested in printing
 ///
 /// \param op is the SEGMENTOP PcodeOp
+/// - slot 0 is the spaceid constant
+/// - slot 1 is the segment, we could conceivably try to annotate the segment here
+/// - slot 2 is the pointer we are really interested in printing
+///
+/// \param op is the SEGMENTOP PcodeOp
 void PrintC::opSegmentOp(const PcodeOp *op)
 
 {
-  pushVn(op->getIn(2),op,mods);
+  // Save any existing scalar segment hint (nesting-safe)
+  bool oldActive = scalarSegHintActive;
+  uint4 oldSeg = scalarSegValueHint;
+
+  uintb segHint = 0;
+  bool haveSegHint = false;
+
+  // Slot 1 is the segment selector/context
+  const Varnode *segVN = op->getIn(1);
+  if (segVN != (const Varnode *)0 && segVN->isConstant() && segVN->getSize() == 2) {
+    segHint = segVN->getOffset() & 0xffff;
+    haveSegHint = true;
+    SEGDBG("PrintC::opSegmentOp: segVN const hint=0x%llx op=%s",
+           (unsigned long long)segHint, segdbg_pcodeop(op).c_str());
+  }
+  else {
+    // Fallback: derive segment from the pcode op address (Win16 ram is typically seg<<16|off)
+    uintb pc = op->getAddr().getOffset();
+    uintb pcSeg = (pc >> 16) & 0xffff;
+    if (pcSeg != 0) {
+      segHint = pcSeg;
+      haveSegHint = true;
+      SEGDBG("PrintC::opSegmentOp: segVN not const; using pcSeg=0x%llx (pc=0x%llx) op=%s",
+             (unsigned long long)pcSeg, (unsigned long long)pc, segdbg_pcodeop(op).c_str());
+    }
+    else {
+      SEGDBG("PrintC::opSegmentOp: no seg hint available op=%s", segdbg_pcodeop(op).c_str());
+    }
+  }
+
+  if (haveSegHint) {
+    scalarSegHintActive = true;
+    scalarSegValueHint = (uint4)segHint;
+  }
+
+  // Print the actual pointer expression (slot 2) under the segment hint
+  pushVn(op->getIn(2), op, mods);
+
+  // Restore previous hint state
+  scalarSegHintActive = oldActive;
+  scalarSegValueHint = oldSeg;
 }
 
 void PrintC::opCpoolRefOp(const PcodeOp *op)
@@ -1741,56 +1826,129 @@ bool PrintC::pushPtrCodeConstant(uintb val,const TypePointer *ct,
   return false;
 }
 
-void PrintC::pushConstant(uintb val,const Datatype *ct,tagtype tag,
-			    const Varnode *vn,
-			    const PcodeOp *op)
+void PrintC::pushConstant(uintb val, const Datatype *ct, tagtype tag,
+                          const Varnode *vn,
+                          const PcodeOp *op)
 {
+  // --- Win16 segmented printing assist ---
+  // If we have an active segment hint (usually from PIECE/CONCAT22(seg,off)),
+  // try to print 16-bit constants as symbols in that hinted segment.
+  //
+  // Example:
+  //   seg hint = 0x1008, val=0x4872  => far=0x10084872
+  //   if ram:0x10084872 is exactly PARTS::rghuldefSB, print "rghuldefSB"
+  //
+  auto tryPrintSegmentHintSymbol = [&](void) -> bool {
+    if (!scalarSegHintActive) return false;
+    if (ct == (const Datatype *)0) return false;
+
+    int4 sz = ct->getSize();
+    if (sz != 2) return false;                 // only 16-bit offsets
+    if (op == (const PcodeOp *)0) return false;
+
+    // Only attempt on integer-ish constants (we'll call this from those cases)
+    uintb off16 = val & 0xffff;
+    uintb far = ((uintb)scalarSegValueHint << 16) | off16;
+
+    // Prefer 'ram' for the combined address (Win16 far pointers are encoded seg<<16|off)
+    AddrSpace *ram = glb->translate->getSpaceByName("ram");
+    if (ram == (AddrSpace *)0) return false;
+
+    Address addr(ram, far);
+    SymbolEntry *ent = glb->symboltab->getGlobalScope()->queryByAddr(addr, op->getAddr());
+
+    if (ent == (SymbolEntry *)0) {
+      SEGDBG("PrintC::pushConstant: segHint=0x%x val=0x%llx -> far=0x%llx : <no sym>",
+             (unsigned)scalarSegValueHint,
+             (unsigned long long)val,
+             (unsigned long long)far);
+      return false;
+    }
+
+    uintb delta = addr.getOffset() - ent->getAddr().getOffset();
+    if (delta != 0) {
+      SEGDBG("PrintC::pushConstant: segHint=0x%x val=0x%llx -> far=0x%llx : sym='%s' delta=0x%llx (skip)",
+             (unsigned)scalarSegValueHint,
+             (unsigned long long)val,
+             (unsigned long long)far,
+             ent->getSymbol()->getName().c_str(),
+             (unsigned long long)delta);
+      return false;   // only substitute on exact hits
+    }
+
+    SEGDBG("PrintC::pushConstant: segHint=0x%x val=0x%llx -> far=0x%llx : sym='%s' (EXACT)",
+           (unsigned)scalarSegValueHint,
+           (unsigned long long)val,
+           (unsigned long long)far,
+           ent->getSymbol()->getName().c_str());
+
+    // Print as a variable/symbol token
+    pushAtom(Atom(ent->getSymbol()->getName(), vartoken, EmitMarkup::var_color, op, vn));
+    return true;
+  };
+
   Datatype *subtype;
-  switch(ct->getMetatype()) {
+  switch (ct->getMetatype()) {
   case TYPE_UINT:
-    if (ct->isCharPrint())
-      pushCharConstant(val,(TypeChar *)ct,tag,vn,op);
-    else if (ct->isEnumType())
-      pushEnumConstant(val,(TypeEnum *)ct,tag,vn,op);
-    else
-      push_integer(val,ct->getSize(),false,tag,vn,op);
+    if (ct->isCharPrint()) {
+      pushCharConstant(val, (TypeChar *)ct, tag, vn, op);
+    }
+    else if (ct->isEnumType()) {
+      pushEnumConstant(val, (TypeEnum *)ct, tag, vn, op);
+    }
+    else {
+      if (tryPrintSegmentHintSymbol()) return;
+      push_integer(val, ct->getSize(), false, tag, vn, op);
+    }
     return;
+
   case TYPE_INT:
-    if (ct->isCharPrint())
-      pushCharConstant(val,(TypeChar *)ct,tag,vn,op);
-    else if (ct->isEnumType())
-      pushEnumConstant(val,(TypeEnum *)ct,tag,vn,op);
-    else
-      push_integer(val,ct->getSize(),true,tag,vn,op);
+    if (ct->isCharPrint()) {
+      pushCharConstant(val, (TypeChar *)ct, tag, vn, op);
+    }
+    else if (ct->isEnumType()) {
+      pushEnumConstant(val, (TypeEnum *)ct, tag, vn, op);
+    }
+    else {
+      if (tryPrintSegmentHintSymbol()) return;
+      push_integer(val, ct->getSize(), true, tag, vn, op);
+    }
     return;
+
   case TYPE_UNKNOWN:
-    push_integer(val,ct->getSize(),false,tag,vn,op);
+    if (tryPrintSegmentHintSymbol()) return;
+    push_integer(val, ct->getSize(), false, tag, vn, op);
     return;
+
   case TYPE_BOOL:
-    pushBoolConstant(val,(const TypeBase *)ct,tag,vn,op);
+    pushBoolConstant(val, (const TypeBase *)ct, tag, vn, op);
     return;
+
   case TYPE_VOID:
     clear();
     throw LowlevelError("Cannot have a constant of type void");
+
   case TYPE_PTR:
   case TYPE_PTRREL:
-    if (option_NULL&&(val==0)) { // A null pointer
-      pushAtom(Atom(nullToken,vartoken,EmitMarkup::var_color,op,vn));
+    if (option_NULL && (val == 0)) { // A null pointer
+      pushAtom(Atom(nullToken, vartoken, EmitMarkup::var_color, op, vn));
       return;
     }
     subtype = ((TypePointer *)ct)->getPtrTo();
     if (subtype->isCharPrint()) {
-      if (pushPtrCharConstant(val,(const TypePointer *)ct,vn,op))
-	return;
+      if (pushPtrCharConstant(val, (const TypePointer *)ct, vn, op))
+        return;
     }
-    else if (subtype->getMetatype()==TYPE_CODE) {
-      if (pushPtrCodeConstant(val,(const TypePointer *)ct,vn,op))
-	return;
+    else if (subtype->getMetatype() == TYPE_CODE) {
+      if (pushPtrCodeConstant(val, (const TypePointer *)ct, vn, op))
+        return;
     }
     break;
+
   case TYPE_FLOAT:
-    push_float(val,ct->getSize(),tag,vn,op);
+    push_float(val, ct->getSize(), tag, vn, op);
     return;
+
   case TYPE_SPACEBASE:
   case TYPE_CODE:
   case TYPE_ARRAY:
@@ -1803,17 +1961,26 @@ void PrintC::pushConstant(uintb val,const Datatype *ct,tagtype tag,
   case TYPE_PARTIALUNION:
     break;
   }
+
   // Default printing
   if (!option_nocasts) {
-    pushOp(&typecast,op);
+    pushOp(&typecast, op);
     pushType(ct);
   }
   pushMod();
   if (!isSet(force_dec))
     setMod(force_hex);
-  push_integer(val,ct->getSize(),false,tag,vn,op);
+
+  // As a last resort for odd metatypes, still allow the seg-hint substitution if it's 16-bit.
+  if (ct->getSize() == 2 && tryPrintSegmentHintSymbol()) {
+    popMod();
+    return;
+  }
+
+  push_integer(val, ct->getSize(), false, tag, vn, op);
   popMod();
 }
+
 
 bool PrintC::pushEquate(uintb val,int4 sz,const EquateSymbol *sym,const Varnode *vn,const PcodeOp *op)
 

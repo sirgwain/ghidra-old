@@ -71,6 +71,8 @@ class BlockDoWhile;
 class BlockInfLoop;
 class BlockSwitch;
 class Scope;
+class AddrSpace;
+class SymbolEntry;
 class Symbol;
 class EquateSymbol;
 class Comment;
@@ -276,6 +278,24 @@ protected:
   uint4 instr_comment_type;		///< Type of instruction comments to display
   uint4 head_comment_type;		///< Type of header comments to display
   namespace_strategy namespc_strategy;	///< How should namespace tokens be displayed
+  // --- Win16 segmented pointer printing support ---
+  // When printing the *offset* half of a far pointer (e.g., CONCAT16(seg, off)),
+  // prefer symbol resolution in the hinted segment rather than defaulting to DS-based symbols.
+  AddrSpace *scalarSegSpaceHint;	///< Address space used when resolving a segmented constant
+  uintb scalarSegValueHint;		///< Segment selector/value used to synthesize a segmented address
+  bool scalarSegHintActive;		///< True if segmented hint is active for the current constant being printed
+
+  // The hint must persist until deferred nodepend expressions have been emitted.
+  // We record the nodepend stack depth when the hint is set, and auto-clear the hint
+  // when PrintLanguage::recurse() drains back to that floor.  Hints can be nested.
+  int4 scalarSegHintFloor;		///< nodepend.size() at time hint was set
+  struct ScalarSegHintState {
+    AddrSpace *spc;
+    uintb seg;
+    bool active;
+    int4 floor;
+  };
+  vector<ScalarSegHintState> scalarSegHintStack;
 #ifdef CPUI_DEBUG
   bool isStackEmpty(void) const { return (nodepend.empty()&&revpol.empty()); }	///< Return \b true if the RPN stack is empty
   bool isModStackEmpty(void) const { return modstack.empty(); }			///< Return \b true if the printing modification stack is empty
@@ -288,6 +308,8 @@ protected:
   void popMod(void) { mods = modstack.back(); modstack.pop_back(); }		///< Pop to the previous printing modifications
   void setMod(uint4 m) { mods |= m; }						///< Activate the given printing modification
   void unsetMod(uint4 m) { mods &= ~m; }					///< Deactivate the given printing modification
+  void setScalarSegHint(AddrSpace *spc, uintb seg);
+  void clearScalarSegHint(void);
   void pushOp(const OpToken *tok,const PcodeOp *op);			///< Push an operator token onto the RPN stack
   void pushAtom(const Atom &atom);					///< Push a variable token onto the RPN stack
   void pushVn(const Varnode *vn,const PcodeOp *op,uint4 m);	///< Push an expression rooted at a Varnode onto the RPN stack
@@ -587,4 +609,5 @@ public:
 };
 
 } // End namespace ghidra
+
 #endif

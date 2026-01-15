@@ -18,6 +18,7 @@
 #include "double.hh"
 #include "subflow.hh"
 #include "constseq.hh"
+#include "debug.hh"   // SEGDBG helpers (local fork)
 
 namespace ghidra {
 
@@ -1053,6 +1054,65 @@ bool ActionConstantPtr::checkCopy(PcodeOp *op,Funcdata &data)
   return data.getArch()->infer_pointers;
 }
 
+static PcodeOp *findDownstreamOp(Varnode *start, OpCode target, int maxDepth)
+{
+  if (start == (Varnode *)0) return (PcodeOp *)0;
+
+  // Simple worklist (tiny graph, so linear scans are fine)
+  vector<Varnode *> work;
+  vector<int> depth;
+  vector<Varnode *> seen;
+
+  work.push_back(start);
+  depth.push_back(0);
+  seen.push_back(start);
+
+  while (!work.empty()) {
+    Varnode *cur = work.back();
+    int d = depth.back();
+    work.pop_back();
+    depth.pop_back();
+
+    if (d >= maxDepth) continue;
+
+    // Iterate ALL descendant ops
+    for (list<PcodeOp *>::const_iterator it = cur->beginDescend();
+         it != cur->endDescend(); ++it)
+    {
+      PcodeOp *desc = *it;
+      if (desc == (PcodeOp *)0) continue;
+
+      OpCode c = desc->code();
+      if (c == target)
+        return desc;
+
+      // Follow forwarding ops
+      if (c == CPUI_COPY || c == CPUI_INT_ADD || c == CPUI_INT_SUB ||
+          c == CPUI_INT_ZEXT || c == CPUI_INT_SEXT || c == CPUI_SUBPIECE)
+      {
+        Varnode *out = desc->getOut();
+        if (out == (Varnode *)0) continue;
+
+        // Check visited
+        bool already = false;
+        for (size_t i = 0; i < seen.size(); ++i) {
+          if (seen[i] == out) {
+            already = true;
+            break;
+          }
+        }
+        if (already) continue;
+
+        seen.push_back(out);
+        work.push_back(out);
+        depth.push_back(d + 1);
+      }
+    }
+  }
+  return (PcodeOp *)0;
+}
+
+
 /// \brief Determine if given Varnode might be a pointer constant.
 ///
 /// If it is a pointer, return the symbol it points to, or NULL otherwise. If it is determined
@@ -1067,88 +1127,226 @@ bool ActionConstantPtr::checkCopy(PcodeOp *op,Funcdata &data)
 /// \param fullEncoding will hold the full pointer encoding being passed back
 /// \param data is the function being analyzed
 /// \return the recovered symbol or NULL
-SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op,int4 slot,
-					  Address &rampoint,uintb &fullEncoding,Funcdata &data)
+SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc, Varnode *vn, PcodeOp *op, int4 slot,
+                                         Address &rampoint, uintb &fullEncoding, Funcdata &data)
 
 {
   bool needexacthit;
   Architecture *glb = data.getArch();
   Varnode *outvn;
+
   if (vn->getTypeReadFacing(op)->getMetatype() == TYPE_PTR) { // Are we explicitly marked as a pointer
-    rampoint = glb->resolveConstant(spc,vn->getOffset(),vn->getSize(),op->getAddr(),fullEncoding);
+    rampoint = glb->resolveConstant(spc, vn->getOffset(), vn->getSize(), op->getAddr(), fullEncoding);
     needexacthit = false;
   }
   else {
     if (vn->isTypeLock()) return (SymbolEntry *)0; // Locked as NOT a pointer
     needexacthit = true;
-    // Check if the constant is involved in a potential pointer expression
-    // as the base
-    switch(op->code()) {
+
+    // Check if the constant is involved in a potential pointer expression as the base
+    switch (op->code()) {
     case CPUI_CALL:
     case CPUI_CALLIND:
     {
-      if (slot==0)
-	return (SymbolEntry *)0;
+      if (slot == 0)
+        return (SymbolEntry *)0;
       // A constant parameter could be a pointer
       FuncCallSpecs *fc = data.getCallSpecs(op);
-      if (fc != (FuncCallSpecs *)0 && fc->isInputLocked() && fc->numParams() > slot-1) {
-	type_metatype meta = fc->getParam(slot-1)->getType()->getMetatype();
-	if (meta != TYPE_PTR && meta != TYPE_UNKNOWN) {
-	  return (SymbolEntry *)0;	// Definitely not passing a pointer
-	}
+      if (fc != (FuncCallSpecs *)0 && fc->isInputLocked() && fc->numParams() > slot - 1) {
+        type_metatype meta = fc->getParam(slot - 1)->getType()->getMetatype();
+        if (meta != TYPE_PTR && meta != TYPE_UNKNOWN) {
+          return (SymbolEntry *)0; // Definitely not passing a pointer
+        }
       }
       else if (!glb->infer_pointers)
-	return (SymbolEntry *)0;
+        return (SymbolEntry *)0;
       break;
     }
+
     case CPUI_COPY:
       if (!checkCopy(op, data))
-	return (SymbolEntry *)0;
+        return (SymbolEntry *)0;
       break;
+
     case CPUI_PIECE:
-      // Pointers get concatenated in structures
+      // Win16: PIECE(seg,off) -- HI half (slot 0) is a selector, not a pointer constant.
+      if (slot == 0)
+        return (SymbolEntry *)0;
+      // low half can participate in pointer inference
+      if (!glb->infer_pointers)
+        return (SymbolEntry *)0;
+      break;
+
     case CPUI_INT_EQUAL:
     case CPUI_INT_NOTEQUAL:
     case CPUI_INT_LESS:
     case CPUI_INT_LESSEQUAL:
       // A comparison with a constant could be a pointer
       if (!glb->infer_pointers)
-	return (SymbolEntry *)0;
+        return (SymbolEntry *)0;
       break;
+
     case CPUI_INT_ADD:
       outvn = op->getOut();
-      if (outvn->getTypeDefFacing()->getMetatype()==TYPE_PTR) {
-	// Is there another pointer base in this expression
-	if (op->getIn(1-slot)->getTypeReadFacing(op)->getMetatype()==TYPE_PTR)
-	  return (SymbolEntry *)0; // If so, we are not a pointer
-	// FIXME: need to fully explore additive tree
-	needexacthit = false;
+      if (outvn->getTypeDefFacing()->getMetatype() == TYPE_PTR) {
+        // Is there another pointer base in this expression
+        if (op->getIn(1 - slot)->getTypeReadFacing(op)->getMetatype() == TYPE_PTR)
+          return (SymbolEntry *)0; // If so, we are not a pointer
+        // FIXME: need to fully explore additive tree
+        needexacthit = false;
       }
       else if (!glb->infer_pointers)
-	return (SymbolEntry *)0;
+        return (SymbolEntry *)0;
       break;
+
     case CPUI_STORE:
       if (slot != 2)
-	return (SymbolEntry *)0;
+        return (SymbolEntry *)0;
       break;
+
     default:
       return (SymbolEntry *)0;
     }
+
     // Make sure the constant is in the expected range for a pointer
     if (spc->getPointerLowerBound() > vn->getOffset())
       return (SymbolEntry *)0;
     if (spc->getPointerUpperBound() < vn->getOffset())
       return (SymbolEntry *)0;
+
     // Check if the constant looks like a single bit or mask
-    if (bit_transitions(vn->getOffset(),vn->getSize()) < 3)
+    if (bit_transitions(vn->getOffset(), vn->getSize()) < 3)
       return (SymbolEntry *)0;
-    rampoint = glb->resolveConstant(spc,vn->getOffset(),vn->getSize(),op->getAddr(),fullEncoding);
+
+    rampoint = glb->resolveConstant(spc, vn->getOffset(), vn->getSize(), op->getAddr(), fullEncoding);
   }
 
   if (rampoint.isInvalid()) return (SymbolEntry *)0;
-    // Since we are looking for a global address
-    // Assume it is address tied and use empty usepoint
-  SymbolEntry *entry = data.getScopeLocal()->getParent()->queryContainer(rampoint,1,Address());
+
+  // Since we are looking for a global address assume it is address tied and use empty usepoint
+  //
+  // Win16 segmented quirk:
+  //  - A far pointer is commonly constructed as PIECE(seg,off)
+  //  - The low 16-bit offset may flow through arithmetic (INT_ADD, etc.)
+  //  - Default container-lookup can bind the offset into the wrong object if the segment
+  //    association isn't established early.
+  //
+  // We add an EARLY fallback lookup that uses a segment hint derived from a downstream CPUI_PIECE
+  // that ultimately consumes the computed offset.
+  //
+  // IMPORTANT: For x86-16 far pointers, the decompiler commonly encodes the "ram" address as
+  // (segment<<16)|offset (not linearized segment*16+offset).
+
+  Address usepoint = (op != (PcodeOp *)0) ? op->getAddr() : Address();
+
+  // Debug (safe): do NOT call vn->getHigh()/segdbg_varnode here
+  SEGDBG("ActionConstantPtr::isPointer: vn.off=0x%llx size=%d op=%s slot=%d rampoint=%s:0x%llx needexact=%d",
+         (unsigned long long)vn->getOffset(),
+         (int)vn->getSize(),
+         segdbg_pcodeop(op).c_str(),
+         (int)slot,
+         rampoint.getSpace()->getName().c_str(),
+         (unsigned long long)rampoint.getOffset(),
+         (int)needexacthit);
+
+  SymbolEntry *entry = data.getScopeLocal()->getParent()->queryContainer(rampoint, 1, usepoint);
+  if (entry != (SymbolEntry *)0) {
+    uintb delta = rampoint.getOffset() - entry->getAddr().getOffset();
+    SEGDBG("ActionConstantPtr::isPointer: initial hit sym='%s' entry=%s:0x%llx delta=0x%llx",
+           entry->getSymbol()->getName().c_str(),
+           entry->getAddr().getSpace()->getName().c_str(),
+           (unsigned long long)entry->getAddr().getOffset(),
+           (unsigned long long)delta);
+  }
+
+  // --- Segment-hint fallback ---
+  uintb hintSeg = 0;
+  bool haveHintSeg = false;
+
+  
+  PcodeOp *pieceOp = (PcodeOp *)0;
+  PcodeOp *segOp   = (PcodeOp *)0;
+
+  if (op != (PcodeOp *)0) {
+    // Prefer searching forward from this op's output
+    pieceOp = findDownstreamOp(op->getOut(), CPUI_PIECE, 8);
+    segOp   = findDownstreamOp(op->getOut(), CPUI_SEGMENTOP, 8);
+
+    // Also handle if *this* op is itself PIECE/SEGMENTOP
+    if (pieceOp == (PcodeOp *)0 && op->code() == CPUI_PIECE) pieceOp = op;
+    if (segOp   == (PcodeOp *)0 && op->code() == CPUI_SEGMENTOP) segOp = op;
+  }
+
+  // 1) Prefer PIECE hint if available
+  if (pieceOp != (PcodeOp *)0) {
+    Varnode *hi = pieceOp->getIn(0);
+    if (hi != (Varnode *)0 && hi->isConstant() && hi->getSize() == 2) {
+      hintSeg = (uintb)(hi->getOffset() & 0xffff);
+      haveHintSeg = true;
+      SEGDBG("ActionConstantPtr::isPointer: PIECE hint seg=0x%llx via op=%s",
+             (unsigned long long)hintSeg, segdbg_pcodeop(pieceOp).c_str());
+    }
+  }
+
+  // 2) If no PIECE hint, try SEGMENTOP hint
+  if (!haveHintSeg && segOp != (PcodeOp *)0) {
+    Varnode *segVN = segOp->getIn(0);
+
+    // Best case: segment selector is a constant
+    if (segVN != (Varnode *)0 && segVN->isConstant() && segVN->getSize() == 2) {
+      hintSeg = (uintb)(segVN->getOffset() & 0xffff);
+      haveHintSeg = true;
+      SEGDBG("ActionConstantPtr::isPointer: SEGMENTOP hint seg=0x%llx via op=%s",
+             (unsigned long long)hintSeg, segdbg_pcodeop(segOp).c_str());
+    }
+    else {
+      // Fallback: if SEGMENTOP exists but seg input isn't constant, use the op address's segment.
+      // For Win16 in the 'ram' space, op->getAddr().getOffset() is typically (seg<<16)|off.
+      uintb pc = (op != (PcodeOp *)0) ? op->getAddr().getOffset() : 0;
+      uintb pcSeg = (pc >> 16) & 0xffff;
+      if (pcSeg != 0) {
+        hintSeg = pcSeg;
+        haveHintSeg = true;
+        SEGDBG("ActionConstantPtr::isPointer: SEGMENTOP present but segVN not const; using pcSeg=0x%llx (pc=0x%llx) via op=%s",
+               (unsigned long long)pcSeg, (unsigned long long)pc, segdbg_pcodeop(segOp).c_str());
+      }
+    }
+  }
+
+  if (haveHintSeg) {
+    uintb off16 = rampoint.getOffset() & 0xffff;
+    uintb far = (hintSeg << 16) | off16;
+    Address alt(rampoint.getSpace(), far);
+
+    SymbolEntry *altEntry = data.getScopeLocal()->getParent()->queryContainer(alt, 1, usepoint);
+    if (altEntry != (SymbolEntry *)0) {
+      uintb origDelta = (entry != (SymbolEntry *)0)
+                          ? (rampoint.getOffset() - entry->getAddr().getOffset())
+                          : (uintb)-1;
+      uintb altDelta = alt.getOffset() - altEntry->getAddr().getOffset();
+
+      SEGDBG("ActionConstantPtr::isPointer: alt addr=%s:0x%llx sym='%s' entry=%s:0x%llx delta=0x%llx",
+             alt.getSpace()->getName().c_str(),
+             (unsigned long long)alt.getOffset(),
+             altEntry->getSymbol()->getName().c_str(),
+             altEntry->getAddr().getSpace()->getName().c_str(),
+             (unsigned long long)altEntry->getAddr().getOffset(),
+             (unsigned long long)altDelta);
+
+      // Prefer alternate if it is an exact match and original isn't.
+      if (entry == (SymbolEntry *)0 || (altDelta == 0 && origDelta != 0)) {
+        SEGDBG("ActionConstantPtr::isPointer: choosing altEntry (origDelta=0x%llx altDelta=0x%llx)",
+               (unsigned long long)origDelta, (unsigned long long)altDelta);
+        entry = altEntry;
+        rampoint = alt;
+      }
+    }
+    else {
+      SEGDBG("ActionConstantPtr::isPointer: alt addr=%s:0x%llx -> <no symbol>",
+             alt.getSpace()->getName().c_str(), (unsigned long long)alt.getOffset());
+    }
+  }
+
   if (entry != (SymbolEntry *)0) {
     Datatype *ptrType = entry->getSymbol()->getType();
     if (ptrType->getMetatype() == TYPE_ARRAY) {
@@ -1156,11 +1354,12 @@ SymbolEntry *ActionConstantPtr::isPointer(AddrSpace *spc,Varnode *vn,PcodeOp *op
       // In the special case of strings (character arrays) we allow the constant pointer to
       // refer to the middle of the string
       if (ct->isCharPrint())
-	needexacthit = false;
+        needexacthit = false;
     }
     if (needexacthit && entry->getAddr() != rampoint)
       return (SymbolEntry *)0;
   }
+
   return entry;
 }
 

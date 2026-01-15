@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include "printlanguage.hh"
 #include "funcdata.hh"
+#include "debug.hh"
 
 namespace ghidra {
 
@@ -162,6 +163,7 @@ void PrintLanguage::pushOp(const OpToken *tok,const PcodeOp *op)
 void PrintLanguage::pushAtom(const Atom &atom)
 
 {
+  SEGDBG("PrintLanguage::pushAtom(%s)", segdb_atom(atom).c_str());
   if (pending < nodepend.size()) // pending varnodes before atom
     recurse();			// So we must recurse
 
@@ -205,6 +207,7 @@ void PrintLanguage::pushVn(const Varnode *vn,const PcodeOp *op,uint4 m)
 //       nodepend[i] = nodepend[i-1];
 //     nodepend[pending] = NodePending(vn,op,m);
 //   }
+  SEGDBG("PrintLanguage::pushVn(%s)", segdbg_varnode(vn).c_str());
 
   // But it is more efficient to just call them in reverse order
   nodepend.emplace_back(vn,op,m);
@@ -218,6 +221,8 @@ void PrintLanguage::pushVn(const Varnode *vn,const PcodeOp *op,uint4 m)
 void PrintLanguage::pushVnExplicit(const Varnode *vn,const PcodeOp *op)
 
 {
+  SEGDBG("PrintLanguage::pushVnExplicit(%s)", segdbg_varnode(vn).c_str());
+
   if (vn->isAnnotation()) {
     pushAnnotation(vn,op);
     return;
@@ -238,6 +243,8 @@ void PrintLanguage::pushVnExplicit(const Varnode *vn,const PcodeOp *op)
 void PrintLanguage::pushSymbolDetail(const Varnode *vn,const PcodeOp *op,bool isRead)
 
 {
+  SEGDBG("PrintLanguage::pushSymbolDetail(%s)", segdbg_varnode(vn).c_str());
+
   HighVariable *high = vn->getHigh();
   Symbol *sym = high->getSymbol();
   if (sym == (Symbol *)0) {
@@ -537,6 +544,16 @@ void PrintLanguage::recurse(void)
     pending = nodepend.size();
   }
   mods = modsave;
+
+  // Auto-clear a segmented symbol hint once we drain back to the floor
+  // where the hint was set. This ensures the hint covers any deferred
+  // sub-expressions but doesn't leak into unrelated printing.
+  if (scalarSegHintActive && pending <= scalarSegHintFloor) {
+    SEGDBG("  recurse: auto clearScalarSegHint pending=%d floor=%d",
+            (int)pending, (int)scalarSegHintFloor);
+    clearScalarSegHint();
+  }
+
 }
 
 /// Push an operator onto the stack that has a normal binary format.
@@ -580,6 +597,15 @@ void PrintLanguage::resetDefaultsInternal(void)
   line_commentindent = 20;
   namespc_strategy = MINIMAL_NAMESPACES;
   instr_comment_type = Comment::user2 | Comment::warning;
+
+  // Segmented printing hint is transient state used during token emission.
+  scalarSegSpaceHint = (AddrSpace *)0;
+  scalarSegValueHint = 0;
+  scalarSegHintActive = false;
+  scalarSegHintFloor = 0;
+  scalarSegHintStack.clear();
+
+  SEGDBG("resetDefaultsInternal: cleared scalarSeg* hint state");
 }
 
 /// The comment will get emitted as a single line using the high-level language's
@@ -815,6 +841,49 @@ void PrintLanguage::formatBinary(ostream &s,uintb val)
       s << '0';
     mask >>= 1;
   }
+}
+
+
+void PrintLanguage::setScalarSegHint(AddrSpace *spc, uintb seg)
+
+{
+  // Save existing state so hints can be nested safely.
+  ScalarSegHintState st;
+  st.spc = scalarSegSpaceHint;
+  st.seg = scalarSegValueHint;
+  st.active = scalarSegHintActive;
+  st.floor = scalarSegHintFloor;
+  scalarSegHintStack.push_back(st);
+
+  scalarSegSpaceHint = spc;
+  scalarSegValueHint = (seg & 0xffff);
+  scalarSegHintActive = true;
+  scalarSegHintFloor = nodepend.size();
+  SEGDBG("  setScalarSegHint: spc=%s seg=0x%04llx seg_raw=0x%x floor=%d",
+         spc ? spc->getName().c_str() : "<null>",
+         (unsigned long long)(scalarSegValueHint & 0xffff),
+         seg,
+         (int)scalarSegHintFloor);
+}
+
+void PrintLanguage::clearScalarSegHint(void)
+
+{
+  if (!scalarSegHintStack.empty()) {
+    ScalarSegHintState st = scalarSegHintStack.back();
+    scalarSegHintStack.pop_back();
+    scalarSegSpaceHint = st.spc;
+    scalarSegValueHint = st.seg;
+    scalarSegHintActive = st.active;
+    scalarSegHintFloor = st.floor;
+  }
+  else {
+    scalarSegHintActive = false;
+    scalarSegSpaceHint = (AddrSpace *)0;
+    scalarSegValueHint = 0;
+    scalarSegHintFloor = 0;
+  }
+  SEGDBG("  clearScalarSegHint");
 }
 
 } // End namespace ghidra
